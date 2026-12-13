@@ -39,3 +39,12 @@ def test_canary_in_output_blocked(monkeypatch):
 def test_empty_prompt_rejected():
     with TestClient(app) as c:
         assert c.post("/v1/chat", json={"prompt": ""}).status_code == 422
+
+def test_rate_limit(monkeypatch):
+    from app import ratelimit
+
+    monkeypatch.setattr(ratelimit, "limiter", ratelimit.SlidingWindowLimiter(2, 60))
+    monkeypatch.setattr("app.main.call_llm", fake_llm)
+    with TestClient(app) as c:
+        codes = [c.post("/v1/chat", json={"prompt": "hello"}).status_code for _ in range(3)]
+    assert codes == [200, 200, 429]

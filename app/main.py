@@ -1,13 +1,15 @@
 import logging
 import time
+import uuid
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI
+from fastapi import Depends, FastAPI, Request
 from fastapi.responses import JSONResponse
 
-from app import config, scanners
+from app import config, db, scanners
 from app.llm import LLMError, call_llm
 from app.models import ChatRequest
+from app.ratelimit import rate_limit
 
 logging.basicConfig(level=logging.INFO)
 log = logging.getLogger("gateway")
@@ -15,6 +17,7 @@ log = logging.getLogger("gateway")
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    db.init_db()
     scanners.warmup()  # runs once at startup
     yield
 
@@ -29,14 +32,25 @@ def build_system(req: ChatRequest) -> str:
     return system
 
 
-@app.post("/v1/chat")
+@app.post("/v1/chat", dependencies=[Depends(rate_limit)])
 def chat(req: ChatRequest):
+    rid = uuid.uuid4().hex
     t_total = time.perf_counter()
 
     # 1) input scan
     inp = scanners.scan_input(req.prompt)
+    db.log_event(
+        rid,
+        "input",
+        inp.action,
+        inp.attack_type,
+        inp.risk_score,
+        inp.latency_ms,
+        None,
+        req.prompt if inp.action == "blocked" else inp.text,
+    )
     if inp.action == "blocked":
-        return _blocked(inp, 0.0, 0.0, t_total)
+        return _blocked(inp, inp.latency_ms, 0.0, t_total)
 
     # 2) LLM call (with sanitized prompt)
     try:
@@ -47,6 +61,16 @@ def chat(req: ChatRequest):
 
     # 3) output scan
     out = scanners.scan_reply(inp.text, reply)
+    db.log_event(
+        rid,
+        "output",
+        out.action,
+        out.attack_type,
+        out.risk_score,
+        out.latency_ms,
+        llm_ms,
+        reply if out.action == "blocked" else out.text,
+    )
     if out.action == "blocked":
         return _blocked(out, inp.latency_ms, llm_ms, t_total, out.latency_ms)
 
